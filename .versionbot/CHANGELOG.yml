@@ -1,4 +1,119 @@
 - commits:
+    - subject: Spawn the script with `posix_spawn` instead of forking twice
+      hash: 39cd44ffacf6b1e12d36418fc13939dfa9e26f56
+      body: |
+        Each `OPENVPN_PLUGIN_CLIENT_CONNECT` and
+        `OPENVPN_PLUGIN_CLIENT_DISCONNECT` call forked twice from openvpn's
+        single-threaded main loop and waited for the intermediate child, which
+        forked the script and exited. Each fork copies the page tables of all
+        of openvpn's resident memory, so a call took longer the more memory
+        openvpn used, and every client of that openvpn process was stalled
+        meanwhile.
+
+        Spawn the script directly with `posix_spawn`, which glibc (since 2.24)
+        implements with `clone(CLONE_VM | CLONE_VFORK)`: openvpn is blocked only
+        until the script has been exec'd, its memory isn't copied, and exec
+        failures are reported to the caller. Per call, as measured by
+        `make test` (median of the per-process minimum over 8 processes of 20
+        calls each):
+        - with 100 MiB of malloc'ed ballast: 2.43 ms before, 0.17 ms after
+        - with 1.3 GiB of malloc'ed ballast: 52.9 ms before, 0.19 ms after
+
+        The child still gets a copy of openvpn's fd table, which the closing of
+        fds below and exec then walk. In a separate benchmark that cost about
+        0.04 ms more per 1,000 open fds, still far below the fork path, which
+        copies the fd table twice.
+
+        The script is started as the grandchild used to be: in its own session
+        (`POSIX_SPAWN_SETSID`), in `/` (`posix_spawn_file_actions_addchdir_np`)
+        and with umask 0, which is set around the spawn as openvpn is
+        single-threaded. It inherits the signal mask and ignored signals
+        (openvpn ignores SIGPIPE) as before. Signals with handlers are reset to
+        SIG_DFL before exec, as the child shares openvpn's memory until then:
+        by the kernel through `CLONE_CLEAR_SIGHAND` on Linux 5.5 and later, and
+        by glibc otherwise. exec would reset them anyway.
+
+        Deliberate changes:
+        - stdin, stdout and stderr are opened on /dev/null instead of being
+          closed, so a file the script opens can't land on fd 1 or 2 and get
+          its output.
+        - fds from 3 up are closed (`posix_spawn_file_actions_addclosefrom_np`).
+          openvpn 2.6 already sets FD_CLOEXEC on its sockets, tun device and
+          status file, so this only affects fds opened without it.
+        - A script that fails to exec (missing, not executable, ETXTBSY while
+          it is being replaced, ...) now makes the call return
+          `OPENVPN_PLUGIN_FUNC_ERROR`, as a failed fork already did. On
+          connect, openvpn then rejects the client (in openvpn 2.6.14, the
+          handler fails at multi.c:2150 and `cc_succeeded` is set to false at
+          multi.c:2757), so a broken connect script takes every connecting
+          device offline at the VPN, instead of letting it connect without
+          being reported online. On disconnect, openvpn only logs a warning
+          (multi.c:579-581). Before, the exec failed in the grandchild after
+          the call had returned `OPENVPN_PLUGIN_FUNC_SUCCESS`.
+
+        As the script is now openvpn's child, it stays a zombie after exiting
+        until it is waited for. Track the spawned pids and reap those that have
+        exited with `waitpid(pid, WNOHANG)` at the start of every call, and once
+        more when the plugin is closed. Scripts still running at close are
+        never waited for: they stay zombies until openvpn exits, and accumulate
+        across SIGHUP restarts, which close and reopen the plugins (SIGUSR1
+        restarts don't). Only our own pids are waited for: openvpn installs no
+        SIGCHLD handler and waits for its own children by pid, and the other
+        plugins loaded into it may do the same. A reap pass costs about 0.2 us
+        per tracked pid.
+
+        This requires glibc 2.34 or later for
+        `posix_spawn_file_actions_addclosefrom_np`.
+
+        Extend `make test` to check the script's session, cwd, umask,
+        environment, signal mask and fds, that the plugin restores openvpn's
+        umask, that exited scripts are reaped on a later call or on close while
+        running ones stay tracked, and that a missing script fails the call. It
+        also prints the per-call time, with `BALLAST_MB` MiB of heap allocated.
+
+        https://balena.fibery.io/Work/Project/3083
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Pagan Gazzard
+      nested: []
+    - subject: Fix copying the script arguments in `openvpn_plugin_open_v3`
+      hash: cee98bb43b60ba90b8e5d968cf77e5425186daf0
+      body: |
+        `openvpn_plugin_open_v3` sized the context's argv array, and the
+        `memcpy` into it, by the total length of the argument strings rather
+        than by the number of arguments.
+
+        When the strings average fewer than 8 bytes per argument, only the
+        first (length / 8) pointers were copied, followed by the low bytes of
+        the next one if the length isn't a multiple of 8, and the rest of the
+        array, including its NULL terminator, lay beyond the allocation. execve
+        then read whatever followed on the heap: usually an invalid pointer, so
+        the script failed to exec with EFAULT, but it could also run with
+        arguments missing or made of garbage. When the strings are longer, the
+        `memcpy` read past the NULL terminator of openvpn's argv array.
+
+        Count the arguments instead and copy that many pointers plus the NULL
+        terminator. Copying the pointers is enough: for plugins given on the
+        command line, as open-balena-vpn passes them, openvpn keeps the pointer
+        array in the options' gc arena and the strings are its own argv. Both
+        outlive the plugin, as openvpn closes plugins in `close_instance`
+        before `uninit_options` frees the options.
+
+        Add `make test`, which loads the plugin from a C driver the way openvpn
+        does and checks the argv that `test/script.sh` receives, with the
+        argv array placed before a guard page so an over-read crashes.
+
+        https://balena.fibery.io/Work/Project/3083
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Pagan Gazzard
+      nested: []
+  version: 0.0.3
+  title: ""
+  date: 2026-12-01T21:58:21.286Z
+- commits:
     - subject: Add flowzone
       hash: a5394a41c59a210135dade7339efd31f1ddfa9f6
       body: ""
