@@ -13,11 +13,18 @@
 
 /* Required to use strdup */
 #define __EXTENSIONS__
+/*
+ * Required to use POSIX_SPAWN_SETSID, posix_spawn_file_actions_addchdir_np
+ * and posix_spawn_file_actions_addclosefrom_np
+ */
+#define _GNU_SOURCE
 
 /********** Includes */
 #include <stddef.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <openvpn-plugin.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,8 +42,88 @@
 struct plugin_context 
 {
         plugin_log_t plugin_log;
+        posix_spawnattr_t spawn_attr;
+        posix_spawn_file_actions_t spawn_actions;
+        /* Scripts we have spawned and not yet reaped */
+        pid_t *children;
+        size_t n_children;
+        size_t children_size;
         const char *argv[];
 };
+
+/*
+ * Reap the scripts we spawned that have exited, so they don't stay zombies.
+ * Only our own pids are waited for: openvpn and the other plugins loaded into
+ * it wait for their own children by pid.
+ */
+static void reap_children(struct plugin_context *context)
+{
+        plugin_log_t log = context->plugin_log;
+        size_t kept = 0;
+
+        for (size_t i = 0; i < context->n_children; i++) {
+                pid_t pid = context->children[i];
+                int wstatus;
+                pid_t wait_rc = waitpid(pid, &wstatus, WNOHANG);
+
+                /* Still running, or interrupted: check again next time */
+                if (wait_rc == 0 || (wait_rc < 0 && errno == EINTR)) {
+                        context->children[kept++] = pid;
+                        continue;
+                }
+
+                if (wait_rc < 0)
+                        log(PLOG_ERR, PLUGIN_NAME,
+                                        "waitpid failed for pid %d: %s",
+                                        pid, strerror(errno));
+                else if (WIFEXITED(wstatus))
+                        log(PLOG_DEBUG, PLUGIN_NAME,
+                                        "child pid %d exited with status %d",
+                                        pid, WEXITSTATUS(wstatus));
+                else
+                        log(PLOG_DEBUG, PLUGIN_NAME,
+                                        "child pid %d terminated abnormally",
+                                        pid);
+        }
+        context->n_children = kept;
+}
+
+/*
+ * Set up how the script is spawned, as the double fork used to do: in its own
+ * session, in /, with stdin, stdout and stderr on /dev/null, and without any
+ * other fds that openvpn left open without FD_CLOEXEC.
+ */
+static int init_spawn(struct plugin_context *context)
+{
+        posix_spawnattr_t *attr = &context->spawn_attr;
+        posix_spawn_file_actions_t *actions = &context->spawn_actions;
+        int rc;
+
+        rc = posix_spawnattr_init(attr);
+        if (rc != 0)
+                return rc;
+        rc = posix_spawn_file_actions_init(actions);
+        if (rc != 0) {
+                posix_spawnattr_destroy(attr);
+                return rc;
+        }
+
+        if ((rc = posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSID)) != 0 ||
+                        (rc = posix_spawn_file_actions_addopen(actions,
+                                STDIN_FILENO, "/dev/null", O_RDWR, 0)) != 0 ||
+                        (rc = posix_spawn_file_actions_adddup2(actions,
+                                STDIN_FILENO, STDOUT_FILENO)) != 0 ||
+                        (rc = posix_spawn_file_actions_adddup2(actions,
+                                STDIN_FILENO, STDERR_FILENO)) != 0 ||
+                        (rc = posix_spawn_file_actions_addchdir_np(actions,
+                                "/")) != 0 ||
+                        (rc = posix_spawn_file_actions_addclosefrom_np(actions,
+                                STDERR_FILENO + 1)) != 0) {
+                posix_spawn_file_actions_destroy(actions);
+                posix_spawnattr_destroy(attr);
+        }
+        return rc;
+}
 
 /* Handle an authentication request */
 static int deferred_handler(struct plugin_context *context, 
@@ -44,153 +131,53 @@ static int deferred_handler(struct plugin_context *context,
 {
         plugin_log_t log = context->plugin_log;
         pid_t pid;
+        mode_t old_umask;
+        int rc;
 
         log(PLOG_DEBUG, PLUGIN_NAME, 
                         "Deferred handler using script_path=%s", 
                         context->argv[SCRIPT_NAME_IDX]);
 
-        pid = fork();
+        /* Make room to track the child before spawning it */
+        if (context->n_children == context->children_size) {
+                size_t size = context->children_size ?
+                        context->children_size * 2 : 16;
+                pid_t *children = realloc(context->children,
+                                size * sizeof(*children));
 
-        /* Parent - child failed to fork */
-        if (pid < 0) {
-                log(PLOG_ERR, PLUGIN_NAME, 
-                                "pid failed < 0 check, got %d", pid);
-                return OPENVPN_PLUGIN_FUNC_ERROR;
-        }
-
-        /* Parent - child forked successfully 
-         *
-         * Here we wait until that child completes before notifying OpenVPN of
-         * our status.
-         */
-        if (pid > 0) {
-                pid_t wait_rc;
-                int wstatus;
-
-                log(PLOG_DEBUG, PLUGIN_NAME, "child pid is %d", pid);
-                
-                /* Block until the child returns */
-                wait_rc = waitpid(pid, &wstatus, 0);
-
-                /* Values less than 0 indicate no child existed */
-                if (wait_rc < 0) {
+                if (children == NULL) {
                         log(PLOG_ERR, PLUGIN_NAME,
-                                        "wait failed for pid %d, waitpid got %d",
-                                        pid, wait_rc);
+                                        "allocating memory for child pids failed");
                         return OPENVPN_PLUGIN_FUNC_ERROR;
                 }
+                context->children = children;
+                context->children_size = size;
+        }
 
-                /* WIFEXITED will be true if the child exited normally, any
-                 * other return indicates an abnormal termination.
-                 */
-                if (WIFEXITED(wstatus)) {
-                        log(PLOG_DEBUG, PLUGIN_NAME, 
-                                        "child pid %d exited with status %d", 
-                                        pid, WEXITSTATUS(wstatus));
-                        return WEXITSTATUS(wstatus);
-                }
+        /*
+         * posix_spawn only blocks until the script has been exec'd, and
+         * reports exec failures here. Unlike fork, it doesn't copy openvpn's
+         * page tables, which takes longer the more memory openvpn uses.
+         *
+         * The script runs with umask 0 as before. The umask is per process,
+         * and openvpn is single-threaded, so set it around the spawn.
+         */
+        old_umask = umask(0);
+        rc = posix_spawn(&pid, context->argv[SCRIPT_NAME_IDX],
+                        &context->spawn_actions, &context->spawn_attr,
+                        (char *const*)context->argv, (char *const*)envp);
+        umask(old_umask);
 
-                log(PLOG_ERR, PLUGIN_NAME,
-                                "child pid %d terminated abnormally",
-                                pid);
+        if (rc != 0) {
+                log(PLOG_ERR, PLUGIN_NAME, "Error trying to spawn %s: %s",
+                                context->argv[SCRIPT_NAME_IDX], strerror(rc));
                 return OPENVPN_PLUGIN_FUNC_ERROR;
         }
 
+        log(PLOG_DEBUG, PLUGIN_NAME, "child pid is %d", pid);
+        context->children[context->n_children++] = pid;
 
-        /* Child Control - Spin off our sucessor */
-        pid = fork();
-
-        /* Notify our parent that our child faild to fork */
-        if (pid < 0) 
-                exit(OPENVPN_PLUGIN_FUNC_ERROR);
-        
-        /* Let our parent know that our child is working appropriately */
-        if (pid > 0)
-                exit(OPENVPN_PLUGIN_FUNC_SUCCESS);
-
-        /* Child Spawn - This process actually spawns the script */
-        
-        /* Daemonize */
-        umask(0);
-        setsid();
-
-        /* Close open files and move to root */
-        int chdir_rc = chdir("/");
-        if (chdir_rc < 0)
-                log(PLOG_DEBUG, PLUGIN_NAME,
-                                "Error trying to change pwd to \'/\'");
-        close(STDIN_FILENO);
-        close(STDOUT_FILENO);
-        close(STDERR_FILENO);
-
-        int execve_rc = execve(context->argv[0], 
-                        (char *const*)context->argv, 
-                        (char *const*)envp);
-        if ( execve_rc == -1 ) {
-                switch(errno) {
-                        case E2BIG:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: E2BIG");
-                                break;
-                        case EACCES:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: EACCES");
-                                break;
-                        case EAGAIN:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: EAGAIN");
-                                break;
-                        case EFAULT:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: EFAULT");
-                                break;
-                        case EINTR:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: EINTR");
-                                break;
-                        case EINVAL:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: EINVAL");
-                                break;
-                        case ELOOP:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ELOOP");
-                                break;
-                        case ENAMETOOLONG:
-                                log(PLOG_DEBUG, PLUGIN_NAME,
-                                                "Error trying to exec: ENAMETOOLONG");
-                                break;
-                        case ENOENT:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ENOENT");
-                                break;
-                        case ENOEXEC:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ENOEXEC");
-                                break;
-                        case ENOLINK:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ENOLINK");
-                                break;
-                        case ENOMEM:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ENOMEM");
-                                break;
-                        case ENOTDIR:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ENOTDIR");
-                                break;
-                        case ETXTBSY:
-                                log(PLOG_DEBUG, PLUGIN_NAME, 
-                                                "Error trying to exec: ETXTBSY");
-                                break;
-                        default:
-                                log(PLOG_ERR, PLUGIN_NAME, 
-                                                "Error trying to exec: unknown, errno: %d", 
-                                                errno);
-                }
-        }
-        exit(EXIT_FAILURE);
+        return OPENVPN_PLUGIN_FUNC_SUCCESS;
 }
 
 /* We require OpenVPN Plugin API v3 */
@@ -225,21 +212,27 @@ OPENVPN_EXPORT int openvpn_plugin_open_v3(const int struct_version,
 
 
         /*
-         * Determine the size of the arguments provided so we can allocate and
-         * argv array of appropriate length.
+         * Count the script path and its arguments so we can allocate an argv
+         * array of appropriate length.
          */
-        size_t arg_size = 0;
-        for (int arg_idx = 1; arguments->argv[arg_idx]; arg_idx++)
-                arg_size += strlen(arguments->argv[arg_idx]);
+        size_t arg_count = 0;
+        while (arguments->argv[arg_count + 1])
+                arg_count++;
 
 
         /* 
          * Plugin init will fail unless we create a handler, so we'll store our
          * script path and it's arguments there as we have to create it anyway. 
+         * The array has room for the NULL terminator too.
          */
-        context = (struct plugin_context *) malloc(
-                        sizeof(struct plugin_context) + arg_size);
-        memset(context, 0, sizeof(struct plugin_context) + arg_size);
+        context = (struct plugin_context *) calloc(1,
+                        sizeof(struct plugin_context) +
+                        (arg_count + 1) * sizeof(context->argv[0]));
+        if (context == NULL) {
+                log(PLOG_ERR, PLUGIN_NAME,
+                                "ERROR: allocating memory for context failed");
+                return OPENVPN_PLUGIN_FUNC_ERROR;
+        }
         context->plugin_log = log;
 
 
@@ -251,10 +244,14 @@ OPENVPN_EXPORT int openvpn_plugin_open_v3(const int struct_version,
          * IDX 0 should correspond to the library, IDX 1 should be the
          * script, and any subsequent entries should be arguments to the script.
          *
-         * Note that if arg_size is 0 no script argument was included.
+         * Note that if arg_count is 0 no script argument was included.
+         *
+         * The strings themselves are owned by openvpn, which keeps them until
+         * after it has closed the plugin, so copying the pointers is enough.
          */
-        if (arg_size > 0) {
-                memcpy(&context->argv, &arguments->argv[1], arg_size);
+        if (arg_count > 0) {
+                memcpy(context->argv, &arguments->argv[1],
+                                (arg_count + 1) * sizeof(context->argv[0]));
 
                 log(PLOG_DEBUG, PLUGIN_NAME, 
                                 "script_path=%s", 
@@ -265,6 +262,15 @@ OPENVPN_EXPORT int openvpn_plugin_open_v3(const int struct_version,
                                 "ERROR: no script_path specified in config file");
                 return OPENVPN_PLUGIN_FUNC_ERROR;
         }        
+
+        int spawn_rc = init_spawn(context);
+        if (spawn_rc != 0) {
+                free(context);
+                log(PLOG_ERR, PLUGIN_NAME,
+                                "ERROR: setting up posix_spawn failed: %s",
+                                strerror(spawn_rc));
+                return OPENVPN_PLUGIN_FUNC_ERROR;
+        }
 
         /* Pass state back to OpenVPN so we get handed it back later */
         retptr->handle = (openvpn_plugin_handle_t) context;
@@ -286,6 +292,8 @@ OPENVPN_EXPORT int openvpn_plugin_func_v3(const int struct_version,
 
         log(PLOG_DEBUG, PLUGIN_NAME, "FUNC: openvpn_plugin_func_v3");
 
+        reap_children(context);
+
         /* Safeguard on openvpn versions */
         if (struct_version < OPENVPN_PLUGINv3_STRUCTVER) {
                 log(PLOG_ERR, PLUGIN_NAME, 
@@ -304,5 +312,15 @@ OPENVPN_EXPORT int openvpn_plugin_func_v3(const int struct_version,
 OPENVPN_EXPORT void openvpn_plugin_close_v1(openvpn_plugin_handle_t handle)
 {
         struct plugin_context *context = (struct plugin_context *) handle;
+
+        /*
+         * Scripts still running are reparented to init when openvpn exits.
+         * If openvpn only reloads its plugins, they stay its zombies until it
+         * exits.
+         */
+        reap_children(context);
+        free(context->children);
+        posix_spawn_file_actions_destroy(&context->spawn_actions);
+        posix_spawnattr_destroy(&context->spawn_attr);
         free(context);
 }
