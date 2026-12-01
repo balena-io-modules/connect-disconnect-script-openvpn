@@ -225,21 +225,27 @@ OPENVPN_EXPORT int openvpn_plugin_open_v3(const int struct_version,
 
 
         /*
-         * Determine the size of the arguments provided so we can allocate and
-         * argv array of appropriate length.
+         * Count the script path and its arguments so we can allocate an argv
+         * array of appropriate length.
          */
-        size_t arg_size = 0;
-        for (int arg_idx = 1; arguments->argv[arg_idx]; arg_idx++)
-                arg_size += strlen(arguments->argv[arg_idx]);
+        size_t arg_count = 0;
+        while (arguments->argv[arg_count + 1])
+                arg_count++;
 
 
         /* 
          * Plugin init will fail unless we create a handler, so we'll store our
          * script path and it's arguments there as we have to create it anyway. 
+         * The array has room for the NULL terminator too.
          */
-        context = (struct plugin_context *) malloc(
-                        sizeof(struct plugin_context) + arg_size);
-        memset(context, 0, sizeof(struct plugin_context) + arg_size);
+        context = (struct plugin_context *) calloc(1,
+                        sizeof(struct plugin_context) +
+                        (arg_count + 1) * sizeof(context->argv[0]));
+        if (context == NULL) {
+                log(PLOG_ERR, PLUGIN_NAME,
+                                "ERROR: allocating memory for context failed");
+                return OPENVPN_PLUGIN_FUNC_ERROR;
+        }
         context->plugin_log = log;
 
 
@@ -251,10 +257,14 @@ OPENVPN_EXPORT int openvpn_plugin_open_v3(const int struct_version,
          * IDX 0 should correspond to the library, IDX 1 should be the
          * script, and any subsequent entries should be arguments to the script.
          *
-         * Note that if arg_size is 0 no script argument was included.
+         * Note that if arg_count is 0 no script argument was included.
+         *
+         * The strings themselves are owned by openvpn, which keeps them until
+         * after it has closed the plugin, so copying the pointers is enough.
          */
-        if (arg_size > 0) {
-                memcpy(&context->argv, &arguments->argv[1], arg_size);
+        if (arg_count > 0) {
+                memcpy(context->argv, &arguments->argv[1],
+                                (arg_count + 1) * sizeof(context->argv[0]));
 
                 log(PLOG_DEBUG, PLUGIN_NAME, 
                                 "script_path=%s", 

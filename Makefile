@@ -36,5 +36,13 @@ all: plugin
 
 plugin: $(OUT)
 
+test/driver: test/driver.c
+	$(CC) $(CFLAGS) -o $@ $< -ldl
+
+test: plugin test/driver
+	test/driver $(CURDIR)/$(OUT) $(CURDIR)/test/script.sh
+
 clean:
-	rm -f *.so
+	rm -f *.so test/driver
+
+.PHONY: all plugin test clean
